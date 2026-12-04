@@ -1,20 +1,12 @@
 package pdf
 
 import (
-	_ "embed"
 	"fmt"
 	"io"
 	"strings"
 
-	"github.com/beevik/etree"
 	"github.com/signintech/gopdf"
 )
-
-//go:embed assets/fonts/Roboto-Regular.ttf
-var RobotoRegular []byte
-
-//go:embed assets/fonts/Roboto-Medium.ttf
-var RobotoBold []byte
 
 // NewRendererFromXML creates a new PDF renderer from XML string
 func NewRendererFromXML(str string) (*Renderer, error) {
@@ -24,47 +16,29 @@ func NewRendererFromXML(str string) (*Renderer, error) {
 // newRenderer creates a new PDF renderer from XML string
 func newRenderer(str string) (*Renderer, error) {
 
-	xmlDoc := etree.NewDocument()
-	if err := xmlDoc.ReadFromString(str); err != nil {
-		return nil, err
-	}
-
-	// Parse to PDF document
-	document, err := Parse(xmlDoc)
+	document, err := Parse(str)
 	if err != nil {
 		return nil, err
 	}
 
-	doc := SetLayout(document, nil)
-	if doc == nil {
-		return nil, fmt.Errorf("failed to set layout")
+	doc, err := SetLayout(document, nil)
+	if err != nil {
+		return nil, err
 	}
 
 	return NewRenderer(doc, str)
 }
 
-// NewRenderer creates a new PDF renderer from a parsed document
+// NewRenderer creates a new PDF renderer from a parsed document. It
+// reuses the gopdf instance already initialised by SetLayout so layout
+// and rendering share the exact same font state.
 func NewRenderer(doc *Document, source string) (*Renderer, error) {
-	// Create PDF configuration
-	config := gopdf.Config{
-		PageSize: *gopdf.PageSizeA4,
-	}
-
-	pdf := &gopdf.GoPdf{}
-
-	pdf.Start(config)
-
-	// Load embedded fonts
-	if err := pdf.AddTTFFontData("roboto", RobotoRegular); err != nil {
-		return nil, fmt.Errorf("failed to load roboto font (required for text rendering): %w", err)
-	}
-
-	if err := pdf.AddTTFFontData("robotoBold", RobotoBold); err != nil {
-		// Bold font is optional, continue with regular font only
+	if doc.PdLibDoc == nil || doc.PdLibDoc.Pdf() == nil {
+		return nil, fmt.Errorf("document has no gopdf instance; SetLayout must be called before NewRenderer")
 	}
 
 	return &Renderer{
-		pdf:      pdf,
+		pdf:      doc.PdLibDoc.Pdf(),
 		doc:      doc,
 		rendered: false,
 		source:   source,
@@ -146,7 +120,9 @@ func (r *Renderer) renderWidget(w *Widget) error {
 
 func (r *Renderer) renderDiv(w *Widget) error {
 	r.renderColors(w)
-	r.renderValue(w)
+	if err := r.renderValue(w); err != nil {
+		return err
+	}
 
 	// Render children
 	for _, child := range w.Children {
@@ -220,35 +196,29 @@ func (r *Renderer) renderTableCarry(w *Widget, table *Widget, y float64) error {
 		w.Calculated.Height += w.Padding.Top + w.Padding.Bottom
 	}
 
-	if w == table.CarryHeader && table.CarryLast != nil {
-		carryValue := fmt.Sprintf("%.2f", *table.CarryLast)
-		for i := range w.ValueLines {
-			w.ValueLines[i] = strings.ReplaceAll(w.ValueLines[i], "{carry}", carryValue)
-		}
-	}
-	if w == table.CarryFooter && table.CarryNext != nil {
-		carryValue := fmt.Sprintf("%.2f", *table.CarryNext)
-		for i := range w.ValueLines {
-			w.ValueLines[i] = strings.ReplaceAll(w.ValueLines[i], "{carry}", carryValue)
-		}
-	}
-
 	return r.renderDiv(w)
 }
 
 func (r *Renderer) renderTableRow(w *Widget) error {
-	// Render table cells
+	// A row paints its own background under the cells (one rectangle — a band with no seams
+	// between cells) and its own border over them (a rule under a heading, over a total).
+	r.renderColors(w)
+
 	for _, child := range w.Children {
 		if err := r.renderTableCell(child); err != nil {
 			return err
 		}
 	}
+
+	r.renderBorder(w)
 	return nil
 }
 
 func (r *Renderer) renderTableCell(w *Widget) error {
 	r.renderColors(w)
-	r.renderValue(w)
+	if err := r.renderValue(w); err != nil {
+		return err
+	}
 
 	// Render children
 	for _, child := range w.Children {
@@ -294,26 +264,49 @@ func (r *Renderer) renderImage(w *Widget) error {
 	return nil
 }
 
-func (r *Renderer) renderValue(w *Widget) {
+func (r *Renderer) renderValue(w *Widget) error {
 	if len(w.ValueLines) == 0 {
-		return
+		return nil
 	}
 
-	// Create cell options
-	option := &CellOption{}
+	align := 0
 	if w.Option != nil {
-		option.Align = w.Option.Align
+		align = w.Option.Align
 	}
 
 	// Add middle alignment for single lines
 	if len(w.ValueLines) == 1 {
-		option.Align |= MIDDLE
+		align |= MIDDLE
 	}
 
-	r.renderWidgetText(w, w.ValueLines, option)
+	return r.renderWidgetText(w, w.ValueLines, align)
 }
 
-func (r *Renderer) renderWidgetText(w *Widget, lines []string, option *CellOption) {
+// alignment is where a line sits across its box: LEFT, CENTER or RIGHT. A document that
+// reads right to left mirrors it, and a text with no alignment starts at the right.
+func (r *Renderer) alignment(align int) int {
+	switch {
+	case align&CENTER != 0:
+		return CENTER
+	case align&RIGHT != 0:
+		if r.doc.RTL {
+			return LEFT
+		}
+		return RIGHT
+	case align&LEFT != 0:
+		if r.doc.RTL {
+			return RIGHT
+		}
+		return LEFT
+	}
+
+	if r.doc.RTL {
+		return RIGHT
+	}
+	return LEFT
+}
+
+func (r *Renderer) renderWidgetText(w *Widget, lines []string, align int) error {
 	// Handle text color
 	var textColor *Color
 	if w.Color != nil {
@@ -329,79 +322,110 @@ func (r *Renderer) renderWidgetText(w *Widget, lines []string, option *CellOptio
 		r.pdf.SetTextColor(0, 0, 0)
 	}
 
-	// Set font properties
-	fontFamily := w.Calculated.FontFamily
-	if fontFamily == "" {
-		fontFamily = "roboto"
-	}
-
-	if w.Calculated.Bold {
-		fontFamily = "robotoBold"
-	}
-
-	if err := r.pdf.SetFont(fontFamily, "", w.Calculated.FontSize); err != nil {
-		r.pdf.SetFont("roboto", "", w.Calculated.FontSize)
-	}
-
-	// Get positioning values
-	y := w.Calculated.Y
+	family := w.Calculated.FontFamily
+	size := w.Calculated.FontSize
 	width := w.Calculated.InnerWidth
 	height := w.Calculated.LineHeight
+	horizontal := r.alignment(align)
 
-	// Render each line
+	cellOption := gopdf.CellOption{Align: gopdf.Left}
+	if align&MIDDLE != 0 {
+		cellOption.Align |= gopdf.Middle
+	}
+
+	// the direction its lines run in: the document's, or its text's own (dir="auto")
+	rtl := r.doc.RTL
+	if w.OwnDirection {
+		whole := strings.Join(lines, " ")
+		rtl = firstStrongRTL(whole, rtl)
+	}
+
+	y := w.Calculated.Y
 	for _, line := range lines {
-		r.pdf.SetXY(w.Calculated.X, y)
-
-		// Handle text width overflow
-		textWidth, _ := r.pdf.MeasureTextWidth(line)
-		if width < textWidth {
-			// Truncate text to fit within width
-			bufWidth := 0.0
-			var buf []string
-
-			for _, runeChar := range line {
-				s := string(runeChar)
-				charWidth, _ := r.pdf.MeasureTextWidth(s)
-				bufWidth += charWidth
-				if bufWidth > width {
-					break
-				}
-				buf = append(buf, s)
-			}
-
-			if len(buf) > 0 {
-				line = ""
-				for _, s := range buf {
-					line += s
-				}
-			}
+		fitted, err := r.fitLine(family, size, line, width)
+		if err != nil {
+			return err
 		}
 
-		// Render cell
-		rect := &gopdf.Rect{W: w.Calculated.InnerWidth, H: height}
-
-		// Convert our CellOption to gopdf.CellOption
-		goCellOption := gopdf.CellOption{}
-		if option != nil {
-				if option.Align&LEFT != 0 {
-				goCellOption.Align |= gopdf.Left
-			}
-			if option.Align&CENTER != 0 {
-				goCellOption.Align |= gopdf.Center
-			}
-			if option.Align&RIGHT != 0 {
-				goCellOption.Align |= gopdf.Right
-			}
-			if option.Align&MIDDLE != 0 {
-				goCellOption.Align |= gopdf.Middle
-			}
+		visual := visualOrder(fitted, rtl)
+		runs, err := splitByFace(family, visual)
+		if err != nil {
+			return err
 		}
 
-		r.pdf.CellWithOption(rect, line, goCellOption)
+		widths := make([]float64, len(runs))
+		lineWidth := 0.0
+		for i, run := range runs {
+			if err := r.pdf.SetFont(run.face, "", size); err != nil {
+				return err
+			}
 
-		// Move to next line
+			runWidth, err := r.pdf.MeasureTextWidth(run.text)
+			if err != nil {
+				return err
+			}
+			widths[i] = runWidth
+			lineWidth += runWidth
+		}
+
+		x := w.Calculated.X
+		switch horizontal {
+		case CENTER:
+			x += (width - lineWidth) / 2
+		case RIGHT:
+			x += width - lineWidth
+		}
+
+		for i, run := range runs {
+			if err := r.pdf.SetFont(run.face, "", size); err != nil {
+				return err
+			}
+
+			shift, err := baselineShift(family, run.face, size, align&MIDDLE != 0)
+			if err != nil {
+				return err
+			}
+
+			r.pdf.SetXY(x, y+shift)
+			rect := &gopdf.Rect{W: widths[i], H: height}
+			if err := r.pdf.CellWithOption(rect, run.text, cellOption); err != nil {
+				return err
+			}
+			x += widths[i]
+		}
+
 		y += height
 	}
+
+	return nil
+}
+
+// fitLine cuts a line, in reading order, to the characters that fit a width.
+func (r *Renderer) fitLine(family string, size float64, line string, width float64) (string, error) {
+	lineWidth, err := measureText(r.pdf, family, size, line)
+	if err != nil {
+		return "", err
+	}
+	if lineWidth <= width {
+		return line, nil
+	}
+
+	fitted := 0.0
+	for i, char := range line {
+		charWidth, err := measureText(r.pdf, family, size, string(char))
+		if err != nil {
+			return "", err
+		}
+
+		fitted += charWidth
+		if fitted > width {
+			if i == 0 {
+				return string(char), nil
+			}
+			return line[:i], nil
+		}
+	}
+	return line, nil
 }
 
 func (r *Renderer) renderColors(w *Widget) {

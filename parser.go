@@ -5,10 +5,10 @@ import (
 	"encoding/base64"
 	"fmt"
 	"image/png"
+	"math"
 	"strconv"
 	"strings"
 
-	"github.com/beevik/etree"
 	"github.com/skip2/go-qrcode"
 )
 
@@ -17,8 +17,8 @@ const (
 	A4_HEIGHT = 842
 )
 
-// Parse parses an XML document into a PDF AST
-func Parse(docElement *etree.Document) (*Document, error) {
+// Parse reads a document written in XML into its tree of widgets.
+func Parse(source string) (*Document, error) {
 	doc := &Document{
 		Widget: Widget{
 			Type:     "document",
@@ -27,14 +27,17 @@ func Parse(docElement *etree.Document) (*Document, error) {
 		},
 	}
 
-	root := docElement.Root()
+	root, err := readXML(source)
+	if err != nil {
+		return nil, err
+	}
 	if root == nil {
 		return nil, fmt.Errorf("document has no root element")
 	}
 
 	// Allow implicit document and page
 	if root.Tag != "document" {
-		el := etree.NewElement("document")
+		el := newXMLElement("document")
 		if root.Tag != "page" {
 			page := el.CreateElement("page")
 			for _, child := range root.ChildElements() {
@@ -53,6 +56,18 @@ func Parse(docElement *etree.Document) (*Document, error) {
 	doc.Color = parseColor(color)
 
 	doc.FontFamily = getAttrValue(root, "fontFamily", "roboto")
+	if _, ok := families[doc.FontFamily]; !ok {
+		return nil, fmt.Errorf("unknown fontFamily %q", doc.FontFamily)
+	}
+
+	switch dir := getAttrValue(root, "dir", "ltr"); dir {
+	case "ltr":
+	case "rtl":
+		doc.RTL = true
+	default:
+		return nil, fmt.Errorf("unknown dir %q: it is ltr or rtl", dir)
+	}
+
 	doc.FontSize = parseFloatAttr(root, "fontSize", 14)
 	doc.LineHeight = parseFloatAttr(root, "lineHeight", doc.FontSize)
 	doc.LineSpace = parseFloatAttr(root, "lineSpace", doc.FontSize/5)
@@ -72,7 +87,7 @@ func Parse(docElement *etree.Document) (*Document, error) {
 	return doc, nil
 }
 
-func parsePage(el *etree.Element, doc *Document) (*Page, error) {
+func parsePage(el *xmlElement, doc *Document) (*Page, error) {
 	if el.Tag != "page" {
 		return nil, fmt.Errorf("expected page element, got %s", el.Tag)
 	}
@@ -109,9 +124,9 @@ func parsePage(el *etree.Element, doc *Document) (*Page, error) {
 	return page, nil
 }
 
-func parseToken(tk etree.Token, page *Page, textAsWidget bool) (*Widget, error) {
+func parseToken(tk xmlToken, page *Page, textAsWidget bool) (*Widget, error) {
 	switch t := tk.(type) {
-	case *etree.CharData:
+	case *xmlCharData:
 		text := t.Data
 		if strings.TrimSpace(text) == "" {
 			return nil, nil
@@ -126,7 +141,7 @@ func parseToken(tk etree.Token, page *Page, textAsWidget bool) (*Widget, error) 
 		}
 		return nil, nil
 
-	case *etree.Element:
+	case *xmlElement:
 		return parseElement(t, page)
 
 	default:
@@ -134,7 +149,7 @@ func parseToken(tk etree.Token, page *Page, textAsWidget bool) (*Widget, error) 
 	}
 }
 
-func parseElement(el *etree.Element, page *Page) (*Widget, error) {
+func parseElement(el *xmlElement, page *Page) (*Widget, error) {
 	switch el.Tag {
 	case "header":
 		header, err := parseDiv(el)
@@ -216,7 +231,7 @@ func parseElement(el *etree.Element, page *Page) (*Widget, error) {
 	}
 }
 
-func parseDiv(el *etree.Element) (*Div, error) {
+func parseDiv(el *xmlElement) (*Div, error) {
 	widget, err := parseWidget(el)
 	if err != nil {
 		return nil, err
@@ -235,13 +250,13 @@ func parseDiv(el *etree.Element) (*Div, error) {
 	// Handle text content and children
 	for _, child := range el.Child {
 		switch c := child.(type) {
-		case *etree.CharData:
+		case *xmlCharData:
 			text := c.Data
 			if strings.TrimSpace(text) != "" {
 				div.Value = text
 				div.ValueLines = splitClean(text, "\n")
 			}
-		case *etree.Element:
+		case *xmlElement:
 			w, err := parseElement(c, nil)
 			if err != nil {
 				return nil, err
@@ -255,7 +270,7 @@ func parseDiv(el *etree.Element) (*Div, error) {
 	return div, nil
 }
 
-func parseTable(el *etree.Element) (*Table, error) {
+func parseTable(el *xmlElement) (*Table, error) {
 	widget, err := parseWidget(el)
 	if err != nil {
 		return nil, err
@@ -285,6 +300,7 @@ func parseTable(el *etree.Element) (*Table, error) {
 	table.Children = []*Widget{}
 
 	anyRow := false
+	header := false
 	for _, child := range el.ChildElements() {
 		switch child.Tag {
 		case "carryHeader":
@@ -309,7 +325,7 @@ func parseTable(el *etree.Element) (*Table, error) {
 		case "row":
 			if !anyRow {
 				anyRow = true
-				addTableHeaderColumns(table)
+				header = addTableHeaderColumns(table)
 			}
 			row, err := parseTableRow(child, table)
 			if err != nil {
@@ -321,6 +337,10 @@ func parseTable(el *etree.Element) (*Table, error) {
 		}
 	}
 
+	if err := checkTableRows(table, header); err != nil {
+		return nil, err
+	}
+
 	if table.AlternateColor != nil {
 		setAlternateColor(table)
 	}
@@ -328,7 +348,40 @@ func parseTable(el *etree.Element) (*Table, error) {
 	return table, nil
 }
 
-func parseTableColumns(el *etree.Element, table *Table) error {
+// checkTableRows refuses a table whose rows differ in cell count: layout sizes one column per
+// cell of the first row (the <columns> header when there is one), so a short row has no cell
+// for a column and a long one has cells no column sizes. header says Children[0] is the row
+// built from <columns>, not a <row> of the source, which names rows by their position.
+func checkTableRows(table *Table, header bool) error {
+	if len(table.Children) == 0 {
+		return nil
+	}
+
+	expected := len(table.Children[0].Children)
+	rows := table.Children[1:]
+	first := 2
+	if header {
+		first = 1
+	}
+
+	for i, row := range rows {
+		got := len(row.Children)
+		if got != expected {
+			return fmt.Errorf("table row %d has %d cells, expected %d", first+i, got, expected)
+		}
+	}
+	return nil
+}
+
+func parseTableColumns(el *xmlElement, table *Table) error {
+	// <columns> is the header ROW: its own attributes (a background, a border) paint the
+	// whole band in one stroke, instead of cell by cell.
+	columnsRow, err := parseWidget(el)
+	if err != nil {
+		return err
+	}
+	table.ColumnsRow = columnsRow
+
 	index := 0
 	for _, child := range el.ChildElements() {
 		if child.Tag != "column" {
@@ -348,7 +401,7 @@ func parseTableColumns(el *etree.Element, table *Table) error {
 	return nil
 }
 
-func parseTableColumn(el *etree.Element, table *Table) (*TableColumn, error) {
+func parseTableColumn(el *xmlElement, table *Table) (*TableColumn, error) {
 	widget, err := parseWidget(el)
 	if err != nil {
 		return nil, err
@@ -380,7 +433,7 @@ func parseTableColumn(el *etree.Element, table *Table) (*TableColumn, error) {
 	return col, nil
 }
 
-func parseTableRow(el *etree.Element, table *Table) (*TableRow, error) {
+func parseTableRow(el *xmlElement, table *Table) (*TableRow, error) {
 	widget, err := parseWidget(el)
 	if err != nil {
 		return nil, err
@@ -408,7 +461,7 @@ func parseTableRow(el *etree.Element, table *Table) (*TableRow, error) {
 	return row, nil
 }
 
-func parseTableCell(el *etree.Element, table *Table, index int) (*TableCell, error) {
+func parseTableCell(el *xmlElement, table *Table, index int) (*TableCell, error) {
 	widget, err := parseWidget(el)
 	if err != nil {
 		return nil, err
@@ -440,13 +493,13 @@ func parseTableCell(el *etree.Element, table *Table, index int) (*TableCell, err
 	// Handle text content and children
 	for _, child := range el.Child {
 		switch c := child.(type) {
-		case *etree.CharData:
+		case *xmlCharData:
 			text := c.Data
 			if strings.TrimSpace(text) != "" {
 				cell.Value = text
 				cell.ValueLines = splitClean(text, "\n")
 			}
-		case *etree.Element:
+		case *xmlElement:
 			w, err := parseElement(c, nil)
 			if err != nil {
 				return nil, err
@@ -466,7 +519,7 @@ func parseTableCell(el *etree.Element, table *Table, index int) (*TableCell, err
 	return cell, nil
 }
 
-func parseImage(el *etree.Element) (*Image, error) {
+func parseImage(el *xmlElement) (*Image, error) {
 	widget, err := parseWidget(el)
 	if err != nil {
 		return nil, err
@@ -511,7 +564,7 @@ func parseImage(el *etree.Element) (*Image, error) {
 	return img, nil
 }
 
-func parseQR(el *etree.Element) (*QRCode, error) {
+func parseQR(el *xmlElement) (*QRCode, error) {
 	imgWidget, err := parseImage(el)
 	if err != nil {
 		return nil, err
@@ -524,10 +577,17 @@ func parseQR(el *etree.Element) (*QRCode, error) {
 	qr.Code = getAttrValue(el, "code", "")
 	qr.Level = getAttrValue(el, "level", "high")
 	qr.Version = int(parseFloatAttr(el, "version", 9))
-	qr.Size = int(parseFloatAttr(el, "size", 150))
+	sizeFloat := parseFloatAttr(el, "size", 150)
+	if math.IsNaN(sizeFloat) || math.IsInf(sizeFloat, 0) {
+		return nil, fmt.Errorf("QR code size must be a finite number")
+	}
+	qr.Size = int(sizeFloat)
 
 	if qr.Size == 0 {
 		qr.Size = 150
+	}
+	if qr.Size < 0 || qr.Size > 2048 {
+		return nil, fmt.Errorf("QR code size must be between 1 and 2048, got %d", qr.Size)
 	}
 
 	qr.Width = float64(qr.Size)
@@ -581,7 +641,7 @@ func parseQR(el *etree.Element) (*QRCode, error) {
 	return qr, nil
 }
 
-func parseWidget(el *etree.Element) (*Widget, error) {
+func parseWidget(el *xmlElement) (*Widget, error) {
 	w := &Widget{
 		Type: el.Tag,
 	}
@@ -600,7 +660,17 @@ func parseWidget(el *etree.Element) (*Widget, error) {
 		w.Direction = Direction(dir)
 	}
 
+	switch dir := getAttrValue(el, "dir", ""); dir {
+	case "":
+	case "auto":
+		w.OwnDirection = true
+	default:
+		return nil, fmt.Errorf("unknown dir %q on <%s>: an element's is auto", dir, el.Tag)
+	}
+
 	w.Hidden = parseBoolAttr(el, "hidden", false)
+	w.KeepWithPrevious = parseBoolAttr(el, "keepWithPrevious", false)
+	w.KeepWithNext = parseBoolAttr(el, "keepWithNext", false)
 	w.Wrap = parseBoolAttr(el, "wrap", false)
 
 	w.Padding = parsePadding(el, "padding")
@@ -609,7 +679,9 @@ func parseWidget(el *etree.Element) (*Widget, error) {
 	// Parse alignment exactly like TypeScript: parseAlign(el, w)
 	parseAlign(el, w)
 
-	parseFont(el, w)
+	if err := parseFont(el, w); err != nil {
+		return nil, err
+	}
 
 	w.Border = parseBorder(el, "border")
 
@@ -631,7 +703,7 @@ func parseWidget(el *etree.Element) (*Widget, error) {
 	return w, nil
 }
 
-func parsePadding(el *etree.Element, typ string) *Box {
+func parsePadding(el *xmlElement, typ string) *Box {
 	if typ == "" {
 		typ = "padding"
 	}
@@ -660,7 +732,7 @@ func parsePadding(el *etree.Element, typ string) *Box {
 	return box
 }
 
-func parseMargin(el *etree.Element) *Box {
+func parseMargin(el *xmlElement) *Box {
 	var margin *Box
 
 	if v := getAttrValue(el, "margin", ""); v != "" {
@@ -696,8 +768,11 @@ func parseMargin(el *etree.Element) *Box {
 	return margin
 }
 
-func parseFont(el *etree.Element, w *Widget) {
+func parseFont(el *xmlElement, w *Widget) error {
 	if v := getAttrValue(el, "fontFamily", ""); v != "" {
+		if _, ok := families[v]; !ok {
+			return fmt.Errorf("unknown fontFamily %q", v)
+		}
 		w.FontFamily = v
 	}
 	if v := getAttrValue(el, "fontSize", ""); v != "" {
@@ -706,6 +781,7 @@ func parseFont(el *etree.Element, w *Widget) {
 	if v := getAttrValue(el, "bold", ""); v != "" {
 		w.Bold = parseBool(v)
 	}
+	return nil
 }
 
 func parseBox(v string) *Box {
@@ -736,7 +812,7 @@ func parseBox(v string) *Box {
 	return box
 }
 
-func parseBorder(el *etree.Element, typ string) *Border {
+func parseBorder(el *xmlElement, typ string) *Border {
 	if typ == "" {
 		typ = "border"
 	}
@@ -844,7 +920,7 @@ func parseColor(v string) *Color {
 }
 
 // parseAlign - exactly like TypeScript parseAlign function
-func parseAlign(el *etree.Element, w *Widget) {
+func parseAlign(el *xmlElement, w *Widget) {
 	w.Align = getAttrValue(el, "align", "")
 	if w.Align == "" {
 		return
@@ -895,9 +971,10 @@ func parseHex(v string) int {
 
 // Helper functions
 
-func addTableHeaderColumns(table *Table) {
+// addTableHeaderColumns puts the row built from <columns> first, reporting whether there was one.
+func addTableHeaderColumns(table *Table) bool {
 	if len(table.Columns) == 0 {
-		return
+		return false
 	}
 
 	row := &TableRow{
@@ -906,6 +983,12 @@ func addTableHeaderColumns(table *Table) {
 			Direction: DirectionRow,
 			Children:  []*Widget{},
 		},
+	}
+	if table.ColumnsRow != nil {
+		row.Widget = *table.ColumnsRow
+		row.Widget.Type = "row"
+		row.Widget.Direction = DirectionRow
+		row.Widget.Children = []*Widget{}
 	}
 
 	for _, col := range table.Columns {
@@ -927,6 +1010,7 @@ func addTableHeaderColumns(table *Table) {
 	// Copy row-specific fields to Widget for header row
 	row.Widget.Direction = row.Direction
 	table.Children = append([]*Widget{&row.Widget}, table.Children...)
+	return true
 }
 
 func setAlternateColor(table *Table) {
@@ -953,12 +1037,12 @@ func splitClean(s, sep string) []string {
 	return result
 }
 
-func getAttrValue(el *etree.Element, name, defaultValue string) string {
+func getAttrValue(el *xmlElement, name, defaultValue string) string {
 	v := el.SelectAttrValue(name, defaultValue)
 	return v
 }
 
-func parseFloatAttr(el *etree.Element, name string, defaultValue float64) float64 {
+func parseFloatAttr(el *xmlElement, name string, defaultValue float64) float64 {
 	v := getAttrValue(el, name, "")
 	if v == "" {
 		return defaultValue
@@ -966,7 +1050,7 @@ func parseFloatAttr(el *etree.Element, name string, defaultValue float64) float6
 	return parseFloat(v)
 }
 
-func parseBoolAttr(el *etree.Element, name string, defaultValue bool) bool {
+func parseBoolAttr(el *xmlElement, name string, defaultValue bool) bool {
 	v := getAttrValue(el, name, "")
 	if v == "" {
 		return defaultValue

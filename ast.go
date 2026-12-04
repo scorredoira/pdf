@@ -1,17 +1,19 @@
 package pdf
 
-// Forward declaration for PdfLibDoc
+import "github.com/signintech/gopdf"
+
+// PdfLibDoc wraps a gopdf instance so the layout engine can ask it for
+// real font-aware text measurements (same code path as the renderer).
 type PdfLibDoc struct {
-	FontSize float64
+	pdf *gopdf.GoPdf
 }
 
-func (p *PdfLibDoc) MeasureTextWidth(text string) float64 {
-	if text == "" {
-		return 0
-	}
-	
-	charWidthFactor := 0.45
-	return float64(len(text)) * charWidthFactor * p.FontSize
+func NewPdfLibDoc(pdf *gopdf.GoPdf) *PdfLibDoc {
+	return &PdfLibDoc{pdf: pdf}
+}
+
+func (p *PdfLibDoc) Pdf() *gopdf.GoPdf {
+	return p.pdf
 }
 
 // Alignment constants
@@ -38,6 +40,11 @@ type Document struct {
 	PDF      any        `json:"pdf,omitempty"`
 	PdLibDoc *PdfLibDoc `json:"-"` // PDF library document for layout calculations
 	Pages    []*Page    `json:"pages,omitempty"`
+
+	// RTL: the document reads right to left (dir="rtl"). Every line runs right to left and
+	// the layout is mirrored: a row's first child, a table's first column and a text with
+	// no alignment sit on the right; align="right" ends on the left.
+	RTL bool `json:"rtl,omitempty"`
 }
 
 // DocumentJSON is used for JSON serialization
@@ -170,6 +177,7 @@ type Div struct {
 type Table struct {
 	Widget
 	Columns        []*TableColumn `json:"columns,omitempty"`
+	ColumnsRow     *Widget        `json:"columnsRow,omitempty"`
 	CellPadding    *Box           `json:"cellPadding,omitempty"`
 	CellBorder     *Border        `json:"cellBorder,omitempty"`
 	AlternateColor *Color         `json:"alternateColor,omitempty"`
@@ -223,30 +231,33 @@ type QRCode struct {
 // Widget is the base type for all PDF elements
 type Widget struct {
 	Rect
-	Type            string          `json:"type"`
-	ID              string          `json:"id,omitempty"`
-	Padding         *Box            `json:"padding,omitempty"`
-	Margin          *Box            `json:"margin,omitempty"`
-	Border          *Border         `json:"border,omitempty"`
-	LineHeight      float64         `json:"lineHeight,omitempty"`
-	LineSpace       float64         `json:"lineSpace,omitempty"`
-	FontFamily      string          `json:"fontFamily,omitempty"`
-	FontSize        float64         `json:"fontSize,omitempty"`
-	Bold            bool            `json:"bold,omitempty"`
-	Color           *Color          `json:"color,omitempty"`
-	BackgroundColor *Color          `json:"backgroundColor,omitempty"`
-	StrokeColor     *Color          `json:"strokeColor,omitempty"`
-	Gap             float64         `json:"gap,omitempty"`
-	Direction       Direction       `json:"direction,omitempty"`
-	Children        []*Widget       `json:"children,omitempty"`
-	Hidden          bool            `json:"hidden,omitempty"`
-	Value           string          `json:"value,omitempty"`
-	ValueLines      []string        `json:"valueLines,omitempty"`
-	Wrap            bool            `json:"wrap,omitempty"`
-	Align           string          `json:"align,omitempty"`
-	Option          *CellOption     `json:"option,omitempty"`
-	Calculated      *CalculatedInfo `json:"calculated,omitempty"`
-	PageNumber      int             `json:"pageNumber,omitempty"`
+	Type            string    `json:"type"`
+	ID              string    `json:"id,omitempty"`
+	Padding         *Box      `json:"padding,omitempty"`
+	Margin          *Box      `json:"margin,omitempty"`
+	Border          *Border   `json:"border,omitempty"`
+	LineHeight      float64   `json:"lineHeight,omitempty"`
+	LineSpace       float64   `json:"lineSpace,omitempty"`
+	FontFamily      string    `json:"fontFamily,omitempty"`
+	FontSize        float64   `json:"fontSize,omitempty"`
+	Bold            bool      `json:"bold,omitempty"`
+	Color           *Color    `json:"color,omitempty"`
+	BackgroundColor *Color    `json:"backgroundColor,omitempty"`
+	StrokeColor     *Color    `json:"strokeColor,omitempty"`
+	Gap             float64   `json:"gap,omitempty"`
+	Direction       Direction `json:"direction,omitempty"`
+	Children        []*Widget `json:"children,omitempty"`
+	Hidden          bool      `json:"hidden,omitempty"`
+	Value           string    `json:"value,omitempty"`
+	ValueLines      []string  `json:"valueLines,omitempty"`
+	Wrap            bool      `json:"wrap,omitempty"`
+	// OwnDirection (dir="auto"): its text reads in the direction of its first letter that has
+	// one (a Latin description on a Hebrew receipt), its place on the page the document's
+	OwnDirection bool            `json:"ownDirection,omitempty"`
+	Align        string          `json:"align,omitempty"`
+	Option       *CellOption     `json:"option,omitempty"`
+	Calculated   *CalculatedInfo `json:"calculated,omitempty"`
+	PageNumber   int             `json:"pageNumber,omitempty"`
 
 	// Table-specific fields added to Widget for carry functionality
 	// This enables 1:1 translation with TypeScript without complex casting
@@ -259,8 +270,17 @@ type Widget struct {
 	AlternateColor *Color         `json:"alternateColor,omitempty"`
 	BreakMargin    float64        `json:"breakMargin,omitempty"`
 	CellBorder     *Border        `json:"cellBorder,omitempty"`
-	CellPadding    *Box           `json:"cellPadding,omitempty"`
-	IsHeader       bool           `json:"isHeader,omitempty"`
+
+	// KeepWithPrevious: a block that never starts a page alone after a table — when it does not
+	// fit under the table, the table's last rows go to the next page with it (a document's
+	// totals).
+	KeepWithPrevious bool `json:"keepWithPrevious,omitempty"`
+	// KeepWithNext: a block that never ends a page alone before the next one — when the next
+	// does not start under it (a table's header and first row), it goes to the next page with
+	// it (a table's title).
+	KeepWithNext bool `json:"keepWithNext,omitempty"`
+	CellPadding  *Box `json:"cellPadding,omitempty"`
+	IsHeader     bool `json:"isHeader,omitempty"`
 
 	// Image-specific fields for when widget.Type == "image" or "qr"
 	Bytes        []byte  `json:"bytes,omitempty"`

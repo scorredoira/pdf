@@ -1,14 +1,11 @@
 package pdf
 
 import (
-	"bytes"
 	"fmt"
-	"image"
-	_ "image/gif"
-	_ "image/jpeg"
-	_ "image/png"
 	"sort"
 	"strings"
+
+	"github.com/signintech/gopdf"
 )
 
 // NumberFormatter interface for locale-aware number operations
@@ -17,11 +14,18 @@ type NumberFormatter interface {
 	ParseNumber(text string) (float64, error)
 }
 
-// SetLayout is the main entry point for document layout calculation
-func SetLayout(document *Document, formatter NumberFormatter) *Document {
-	pdLibDoc := &PdfLibDoc{
-		FontSize: 7.7,
+// SetLayout is the main entry point for document layout calculation.
+// It creates a gopdf instance with embedded fonts loaded so the layout
+// engine can measure text widths through the real font, identically to
+// what the renderer will use later.
+func SetLayout(document *Document, formatter NumberFormatter) (*Document, error) {
+	gp := &gopdf.GoPdf{}
+	gp.Start(gopdf.Config{PageSize: gopdf.Rect{W: document.Width, H: document.Height}})
+	if err := AddFonts(gp); err != nil {
+		return nil, err
 	}
+
+	pdLibDoc := NewPdfLibDoc(gp)
 
 	// Set the PDF document reference
 	document.PdLibDoc = pdLibDoc
@@ -32,7 +36,10 @@ func SetLayout(document *Document, formatter NumberFormatter) *Document {
 		pdLibDoc:  pdLibDoc,
 	}
 	layouter.setLayout()
-	return document
+	if layouter.err != nil {
+		return nil, layouter.err
+	}
+	return document, nil
 }
 
 // Layouter handles the PDF document layout calculations
@@ -40,6 +47,9 @@ type Layouter struct {
 	pdLibDoc  *PdfLibDoc
 	doc       *Document
 	formatter NumberFormatter
+
+	// err is the first failure measuring a text; the layout returns it at the end.
+	err error
 }
 
 // setLayout performs the main layout calculation steps
@@ -49,6 +59,42 @@ func (l *Layouter) setLayout() {
 	l.splitPages(l.doc)
 	l.setPageNumbers(l.doc)
 	l.makeAbsolute(l.doc)
+	if l.doc.RTL {
+		l.mirror(l.doc)
+	}
+}
+
+// mirror flips every box across the page's vertical axis, for a document that reads right
+// to left: what was laid out at the left edge ends at the right one. Text alignment is
+// mirrored when it is drawn (renderer.alignment).
+func (l *Layouter) mirror(doc *Document) {
+	width := doc.Width
+	for _, page := range doc.Pages {
+		mirrorWidget(&page.Widget, width)
+		if page.Header != nil {
+			mirrorWidget(page.Header, width)
+		}
+		if page.Footer != nil {
+			mirrorWidget(page.Footer, width)
+		}
+	}
+}
+
+func mirrorWidget(w *Widget, pageWidth float64) {
+	c := w.Calculated
+	if c != nil {
+		content := c.InnerWidth
+		if w.Type == "image" || w.Type == "qr" {
+			content = w.ImgWidth
+		}
+		c.OuterX = pageWidth - c.OuterX - c.OuterWidth
+		c.InnerX = pageWidth - c.InnerX - c.Width
+		c.X = pageWidth - c.X - content
+	}
+
+	for _, child := range w.Children {
+		mirrorWidget(child, pageWidth)
+	}
 }
 
 // setPageNumbers handles page number interpolation
@@ -216,7 +262,7 @@ func (l *Layouter) initValueSize(w *Widget) {
 	if w.Width == 0 {
 		maxWidth := float64(0)
 		for _, line := range w.ValueLines {
-			width := l.pdLibDoc.MeasureTextWidth(line)
+			width := l.measureTextWidth(w.Calculated.FontFamily, w.Calculated.FontSize, line)
 			if width > maxWidth {
 				maxWidth = width
 			}
@@ -283,9 +329,17 @@ func (l *Layouter) splitPage(page *Page) []*Page {
 		bottom := currentY + w.Calculated.OuterHeight
 
 		// if the widget does not fit in the space left and it is
-		// shorter than a full page, move it to the next page.
-		if len(currentPage.Children) > 0 && w.Type != "table" {
-			if bottom > pageBottom {
+		// shorter than a full page, move it to the next page. A table moves when not even its
+		// header and first row fit: it never starts a page with its header alone. A block that
+		// keeps with the next one moves when that one would not start under it.
+		if len(currentPage.Children) > 0 {
+			needed := bottom
+			if w.Type == "table" {
+				needed = currentY + l.leadHeight(w)
+			} else if w.KeepWithNext && i+1 < len(children) {
+				needed = bottom + page.Gap + l.leadHeight(children[i+1])
+			}
+			if needed > pageBottom {
 				currentY = 0
 				currentPage = l.copyPage(page, false)
 				pages = append(pages, currentPage)
@@ -302,8 +356,9 @@ func (l *Layouter) splitPage(page *Page) []*Page {
 		// Only split tables at the page root level
 		if w.Type == "table" {
 			breakMargin := w.BreakMargin
-			if bottom+breakMargin > pageBottom {
-				result := l.splitTable(w, currentPage, currentY, page, &pages)
+			tail := l.keptTail(children[i+1:], page.Gap)
+			if bottom+breakMargin > pageBottom || (tail > 0 && bottom+tail > pageBottom) {
+				result := l.splitTable(w, currentPage, currentY, page, &pages, tail)
 				currentPage = result.currentPage
 
 				currentY = 0
@@ -326,6 +381,37 @@ func (l *Layouter) splitPage(page *Page) []*Page {
 	return pages
 }
 
+// leadHeight is how much of a block has to fit for it to start on a page: a table's header and
+// first row (all of it when it has fewer), any other block whole.
+func (l *Layouter) leadHeight(w *Widget) float64 {
+	if w.Type != "table" {
+		return w.Calculated.OuterHeight
+	}
+	lead := 2
+	if len(w.Columns) == 0 {
+		lead = 1
+	}
+	height := float64(0)
+	for i := 0; i < lead && i < len(w.Children); i++ {
+		height += w.Children[i].Calculated.OuterHeight
+	}
+	return height
+}
+
+// keptTail is the height the blocks right after a table that keep with it take, each with the
+// gap before it: what the table's last page must leave room for. Zero when none follows.
+func (l *Layouter) keptTail(widgets []*Widget, gap float64) float64 {
+	tail := float64(0)
+	for _, w := range widgets {
+		if !w.KeepWithPrevious {
+			break
+		}
+		tail += gap + w.Calculated.OuterHeight
+	}
+
+	return tail
+}
+
 // resetY recalculates Y positions for widgets
 func (l *Layouter) resetY(widgets []*Widget, currentY, gap float64) {
 	y := currentY
@@ -340,7 +426,12 @@ func (l *Layouter) resetY(widgets []*Widget, currentY, gap float64) {
 }
 
 // splitTable handles table splitting across pages
-func (l *Layouter) splitTable(w *Widget, currentPage *Page, currentY float64, page *Page, pages *[]*Page) *splitTableResult {
+//
+// tail is the height of the blocks that keep with the table (keptTail). When the rows left
+// fit on a page but those blocks do not fit under them, the last rows go to the next page so
+// the blocks never start one alone — once, and only when it leaves rows on both pages.
+func (l *Layouter) splitTable(w *Widget, currentPage *Page, currentY float64, page *Page, pages *[]*Page,
+	tail float64) *splitTableResult {
 	margin := float64(0)
 	if w.Margin != nil {
 		margin = w.Margin.Top + w.Margin.Bottom
@@ -365,17 +456,20 @@ func (l *Layouter) splitTable(w *Widget, currentPage *Page, currentY float64, pa
 	pageIndex := 0
 
 	carryLast := (*float64)(nil)
+	tailKept := false
 
 	// Main table splitting loop
 	for {
 		var index int
 		found := false
 
-		// Filter only rows that fit
+		// Filter only rows that fit. breakMargin reserves space at the
+		// bottom of the page for the carry footer + downstream widgets
+		// (totals/footnotes), matching the TS layout.
 		for i := 0; i < len(rows); i++ {
 			row := rows[i]
 
-			rowBottom := currentY + row.Calculated.OuterY + row.Calculated.OuterHeight
+			rowBottom := currentY + row.Calculated.OuterY + row.Calculated.OuterHeight + table.BreakMargin
 
 			if rowBottom > innerHeight {
 				break
@@ -385,9 +479,36 @@ func (l *Layouter) splitTable(w *Widget, currentPage *Page, currentY float64, pa
 			found = true
 		}
 
-		// No more pending rows
-		if !found {
+		if len(rows) == 0 {
 			break
+		}
+
+		// No row fit on this page: force the first one so taller-than-page
+		// rows aren't lost.
+		if !found {
+			index = 1
+			found = true
+		}
+		// A page the table goes on to starts with its header again: it takes a row besides,
+		// however tall. Else a row taller than the page moves on page after page, each with
+		// the header alone, without end.
+		if pageBreak && headerRow != nil && index < 2 && len(rows) >= 2 {
+			index = 2
+		}
+
+		// a row that keeps with the one before it (a totals row) never starts a page alone: the
+		// row before goes on with it, when that leaves this page a row of its own
+		first := 0
+		if pageBreak && headerRow != nil {
+			first = 1
+		}
+		if index < len(rows) && rows[index].KeepWithPrevious && index-1 > first {
+			index--
+		}
+
+		if index == len(rows) && tail > 0 && !tailKept {
+			index = l.rowsLeavingTail(rows, currentY, innerHeight, tail, headerRow != nil)
+			tailKept = true
 		}
 
 		currentRows = make([]*Widget, index)
@@ -420,7 +541,7 @@ func (l *Layouter) splitTable(w *Widget, currentPage *Page, currentY float64, pa
 		// }
 		if table.CarryColumn >= 0 { // Check if carry is enabled (-1 means no carry)
 			currentTable.CarryLast = carryLast
-			sum := l.getColumnSum(currentRows, table.CarryColumn) // Use carry column index directly
+			sum := l.getColumnSum(currentRows, table.CarryColumn)
 			nextValue := float64(0)
 			if carryLast != nil {
 				nextValue = *carryLast
@@ -429,10 +550,7 @@ func (l *Layouter) splitTable(w *Widget, currentPage *Page, currentY float64, pa
 			currentTable.CarryNext = &nextValue
 			carryLast = &nextValue
 
-			// DO NOT interpolate carry during layout - this should match TypeScript behavior
-			// The TypeScript version leaves {carry} placeholders uninterpolated during layout
-			// Interpolation happens during rendering phase in renderTableCarry
-			// l.interpolateCarryWidget(currentTable)
+			l.interpolateCarry(currentTable)
 		}
 
 		if len(rows) == 0 {
@@ -472,6 +590,30 @@ func (l *Layouter) splitTable(w *Widget, currentPage *Page, currentY float64, pa
 	}
 }
 
+// rowsLeavingTail is how many of the rows a page keeps when all of them fit but the tail
+// does not fit under them: all but the last two, so the tail starts the next page with rows
+// above it. All of them when that would leave this page with no row of its own (a header is
+// no row) — the tail then moves alone, as it would without the rule.
+func (l *Layouter) rowsLeavingTail(rows []*Widget, currentY, innerHeight, tail float64, header bool) int {
+	last := rows[len(rows)-1]
+	bottom := currentY + last.Calculated.OuterY + last.Calculated.OuterHeight
+	if bottom+tail <= innerHeight {
+		return len(rows)
+	}
+
+	first := 0
+	if header {
+		first = 1
+	}
+
+	keep := len(rows) - 2
+	if keep <= first {
+		return len(rows)
+	}
+
+	return keep
+}
+
 type splitTableResult struct {
 	currentTable *Widget
 	currentPage  *Page
@@ -498,6 +640,32 @@ func (l *Layouter) setAlternateColor(rows []*Widget, alternateColor *Color) {
 			}
 		}
 	}
+}
+
+// interpolateCarry substitutes {carry} placeholders in carryHeader/Footer
+// value lines with the locale-formatted carry totals. Mirrors the TS
+// layout.interpolateCarry so layout owns the substitution and the
+// renderer just draws already-resolved text.
+func (l *Layouter) interpolateCarry(table *Widget) {
+	if table.CarryHeader != nil && table.CarryLast != nil {
+		text := l.formatCarry(*table.CarryLast)
+		for i, line := range table.CarryHeader.ValueLines {
+			table.CarryHeader.ValueLines[i] = strings.ReplaceAll(line, "{carry}", text)
+		}
+	}
+	if table.CarryFooter != nil && table.CarryNext != nil {
+		text := l.formatCarry(*table.CarryNext)
+		for i, line := range table.CarryFooter.ValueLines {
+			table.CarryFooter.ValueLines[i] = strings.ReplaceAll(line, "{carry}", text)
+		}
+	}
+}
+
+func (l *Layouter) formatCarry(value float64) string {
+	if l.formatter != nil {
+		return l.formatter.FormatNumber("f", value)
+	}
+	return fmt.Sprintf("%.2f", value)
 }
 
 // getColumnSum calculates the sum of values in a specific column
@@ -745,7 +913,8 @@ func (l *Layouter) reflowTexts(w *Widget) {
 func (l *Layouter) wrapText(w *Widget) {
 	var buf []string
 	if w.Value != "" {
-		buf = l.splitLines(w.Value, w.Calculated.FontSize, w.Calculated.InnerWidth)
+		buf = l.splitLines(w.Value, w.Calculated.FontFamily, w.Calculated.FontSize,
+			w.Calculated.InnerWidth)
 	} else {
 		buf = []string{}
 	}
@@ -808,16 +977,24 @@ func (l *Layouter) initWidgetsWidth(w *Widget, parentWidth float64) {
 	innerWidth := w.Calculated.InnerWidth
 
 	if w.Direction == "row" {
-		sumWidth := float64(0)
-		for _, child := range w.Children {
-			sumWidth += child.Calculated.OuterWidth
-		}
-
 		var fixedItems []*Widget
 		for _, child := range w.Children {
 			if child.Width != 0 {
 				fixedItems = append(fixedItems, child)
 			}
+		}
+
+		// Lay out the fixed-width children at their own width first, so their inner width
+		// and their text descendants wrap against that width — a fixed-width row child
+		// otherwise never gets initWidgetsWidth, keeps InnerWidth 0, and its text wraps to
+		// nothing. It also makes the sum below count their real width.
+		for _, child := range fixedItems {
+			l.initWidgetsWidth(child, innerWidth)
+		}
+
+		sumWidth := float64(0)
+		for _, child := range w.Children {
+			sumWidth += child.Calculated.OuterWidth
 		}
 
 		gap := w.Gap * float64(len(w.Children)-1)
@@ -919,13 +1096,9 @@ func (l *Layouter) adjustColumns(table *Widget) {
 
 	columnSizes := make([]float64, columnCount)
 
+	// Parse refuses a table whose rows differ in cell count, so every row has columnCount cells.
 	for _, row := range table.Children {
-		for i := 0; i < columnCount; i++ {
-			if len(row.Children) <= i {
-				panic(fmt.Sprintf("invalid number of row cells, expected %d, got %d", i+1, len(row.Children)))
-			}
-
-			cell := row.Children[i]
+		for i, cell := range row.Children {
 			var rowMax float64
 			if cell.Width != 0 {
 				rowMax = cell.Width
@@ -955,13 +1128,16 @@ func (l *Layouter) adjustColumns(table *Widget) {
 	}
 
 	for _, row := range table.Children {
-		for i := 0; i < columnCount; i++ {
-			if len(row.Children) <= i {
-				panic(fmt.Sprintf("invalid number of row cells, expected %d, got %d", i+1, len(row.Children)))
-			}
-			cell := row.Children[i]
+		for i, cell := range row.Children {
 			cell.Calculated.OuterWidth = columnSizes[i]
 			l.recalculateFromOuterWidth(cell)
+
+			// The column's width reaches what the cell holds: a block in a cell (a
+			// description over its note) was sized against the row's even split, and its
+			// text would wrap at that width, not the column's.
+			for _, child := range cell.Children {
+				l.initWidgetsWidth(child, cell.Calculated.InnerWidth)
+			}
 			l.reflowTexts(cell)
 
 			if cell.Align != "" {
@@ -1172,9 +1348,15 @@ func (l *Layouter) initCalculatedInfo(w *Widget, parent *Widget) {
 			w.Calculated.FontSize = parent.Calculated.FontSize
 		}
 
-		// Exactly like TypeScript: w.calculated.lineHeight = w.lineHeight || parent.calculated.lineHeight
+		// Line height follows, in order: its own lineHeight, else its own fontSize, else the
+		// inherited line height. A widget that sets a larger fontSize than its parent must get
+		// proportional leading — inheriting the parent's line height blindly makes big text
+		// overlap the next line. Deriving it from fontSize matches the document default, where
+		// lineHeight defaults to fontSize.
 		if w.LineHeight != 0 {
 			w.Calculated.LineHeight = w.LineHeight
+		} else if w.FontSize != 0 {
+			w.Calculated.LineHeight = w.FontSize
 		} else {
 			w.Calculated.LineHeight = parent.Calculated.LineHeight
 		}
@@ -1232,20 +1414,18 @@ func (l *Layouter) initImageSizeWidget(w *Widget) {
 
 	if w.ImgWidth == 0 && w.ImgHeight == 0 {
 		if len(w.Bytes) > 0 {
-			img, _, err := image.Decode(bytes.NewReader(w.Bytes))
+			cfg, _, err := decodeImageConfig(w.Bytes)
 			if err == nil {
-				bounds := img.Bounds()
-				w.ImgWidth = float64(bounds.Dx())
-				w.ImgHeight = float64(bounds.Dy())
+				w.ImgWidth = float64(cfg.Width)
+				w.ImgHeight = float64(cfg.Height)
 			}
 		}
 	} else if w.ImgWidth != 0 && w.ImgHeight == 0 {
 		if len(w.Bytes) > 0 {
-			img, _, err := image.Decode(bytes.NewReader(w.Bytes))
+			cfg, _, err := decodeImageConfig(w.Bytes)
 			if err == nil {
-				bounds := img.Bounds()
-				originalWidth := float64(bounds.Dx())
-				originalHeight := float64(bounds.Dy())
+				originalWidth := float64(cfg.Width)
+				originalHeight := float64(cfg.Height)
 				if originalWidth > 0 {
 					w.ImgHeight = (w.ImgWidth / originalWidth) * originalHeight
 				}
@@ -1253,11 +1433,10 @@ func (l *Layouter) initImageSizeWidget(w *Widget) {
 		}
 	} else if w.ImgHeight != 0 && w.ImgWidth == 0 {
 		if len(w.Bytes) > 0 {
-			img, _, err := image.Decode(bytes.NewReader(w.Bytes))
+			cfg, _, err := decodeImageConfig(w.Bytes)
 			if err == nil {
-				bounds := img.Bounds()
-				originalWidth := float64(bounds.Dx())
-				originalHeight := float64(bounds.Dy())
+				originalWidth := float64(cfg.Width)
+				originalHeight := float64(cfg.Height)
 				if originalHeight > 0 {
 					w.ImgWidth = (w.ImgHeight / originalHeight) * originalWidth
 				}
@@ -1291,24 +1470,26 @@ func (l *Layouter) initImageSizeWidget(w *Widget) {
 	l.addjustCalculatedSize(w)
 }
 
-// measureTextWidth measures text width with specified font size
-func (l *Layouter) measureTextWidth(fontSize float64, text string) float64 {
-	current := l.pdLibDoc.FontSize
-	if current != fontSize {
-		l.pdLibDoc.FontSize = fontSize
-		width := l.pdLibDoc.MeasureTextWidth(text)
-		l.pdLibDoc.FontSize = current
-		return width
+// measureTextWidth measures a text in a family at a size through the real fonts, each
+// character in the face that draws it. A failure is kept for SetLayout to return.
+func (l *Layouter) measureTextWidth(family string, fontSize float64, text string) float64 {
+	if text == "" || l.err != nil {
+		return 0
 	}
 
-	return l.pdLibDoc.MeasureTextWidth(text)
+	width, err := measureText(l.pdLibDoc.Pdf(), family, fontSize, text)
+	if err != nil {
+		l.err = err
+		return 0
+	}
+	return width
 }
 
 // splitLines splits text into lines that fit within available width
-func (l *Layouter) splitLines(text string, fontSize, availableWidth float64) []string {
+func (l *Layouter) splitLines(text, family string, fontSize, availableWidth float64) []string {
 	var lines []string
 
-	spaceWidth := l.measureTextWidth(fontSize, " ")
+	spaceWidth := l.measureTextWidth(family, fontSize, " ")
 
 	textLines := strings.Split(text, "\n")
 	for _, textLine := range textLines {
@@ -1322,7 +1503,7 @@ func (l *Layouter) splitLines(text string, fontSize, availableWidth float64) []s
 		lineWidth := float64(0)
 
 		for _, word := range words {
-			wordWidth := l.measureTextWidth(fontSize, word)
+			wordWidth := l.measureTextWidth(family, fontSize, word)
 
 			if wordWidth > availableWidth {
 				if len(line) > 0 {
@@ -1338,7 +1519,7 @@ func (l *Layouter) splitLines(text string, fontSize, availableWidth float64) []s
 					runes := []rune(remainingWord)
 					for _, r := range runes {
 						s := string(r)
-						charWidth := l.measureTextWidth(fontSize, s)
+						charWidth := l.measureTextWidth(family, fontSize, s)
 						if wordWidth+charWidth > availableWidth && len(wordBuff) > 0 {
 							break
 						}

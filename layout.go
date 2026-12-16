@@ -331,7 +331,8 @@ func (l *Layouter) splitPage(page *Page) []*Page {
 		// if the widget does not fit in the space left and it is
 		// shorter than a full page, move it to the next page. A table moves when not even its
 		// header and first row fit: it never starts a page with its header alone. A block that
-		// keeps with the next one moves when that one would not start under it.
+		// keeps with the next one moves when that one would not start under it. A block that
+		// breaks before always moves.
 		if len(currentPage.Children) > 0 {
 			needed := bottom
 			if w.Type == "table" {
@@ -339,7 +340,7 @@ func (l *Layouter) splitPage(page *Page) []*Page {
 			} else if w.KeepWithNext && i+1 < len(children) {
 				needed = bottom + page.Gap + l.leadHeight(children[i+1])
 			}
-			if needed > pageBottom {
+			if needed > pageBottom || w.PageBreakBefore {
 				currentY = 0
 				currentPage = l.copyPage(page, false)
 				pages = append(pages, currentPage)

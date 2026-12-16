@@ -106,6 +106,42 @@ func TestATableNeverStartsAPageWithItsHeaderAlone(t *testing.T) {
 	}
 }
 
+// A block that breaks before starts a new page even when it fits under what precedes it, and
+// the blocks after it follow it there. As a page's first block it starts that page: no empty
+// page before it.
+func TestABlockThatBreaksBeforeStartsANewPage(t *testing.T) {
+	source := `<document><page height="842" padding="40" gap="10">
+<div pageBreakBefore="1">Summary</div>
+<div>Totals</div>
+<div pageBreakBefore="1" keepWithNext="1">Detail</div>
+<table><columns><column width="300">Line</column></columns>
+<row><cell>January</cell></row>
+</table>
+</page></document>`
+
+	renderer, err := NewRendererFromXML(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pages := renderer.GetDocument().Pages
+	if len(pages) != 2 {
+		t.Fatalf("expected two pages, got %d", len(pages))
+	}
+	first := pages[0].Children
+	if len(first) != 2 || findValue(first[0], "Summary") == nil || findValue(first[1], "Totals") == nil {
+		t.Fatal("the first page does not hold the summary and the totals")
+	}
+	second := pages[1].Children
+	if len(second) != 2 || findValue(second[0], "Detail") == nil || second[1].Type != "table" {
+		t.Fatal("the detail and its table did not start the second page")
+	}
+	if second[0].Calculated.OuterY != first[0].Calculated.OuterY {
+		t.Fatalf("the detail starts at %v, not at the top of its page (%v)",
+			second[0].Calculated.OuterY, first[0].Calculated.OuterY)
+	}
+}
+
 // A row taller than a page goes on a page of its own with the header, and the table ends: the
 // rows after it follow. It never moves on from page to page, each with the header alone.
 func TestARowTallerThanAPageEnds(t *testing.T) {

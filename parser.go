@@ -671,6 +671,7 @@ func parseWidget(el *xmlElement) (*Widget, error) {
 	w.Hidden = parseBoolAttr(el, "hidden", false)
 	w.KeepWithPrevious = parseBoolAttr(el, "keepWithPrevious", false)
 	w.KeepWithNext = parseBoolAttr(el, "keepWithNext", false)
+	w.PageBreakBefore = parseBoolAttr(el, "pageBreakBefore", false)
 	w.Wrap = parseBoolAttr(el, "wrap", false)
 
 	w.Padding = parsePadding(el, "padding")

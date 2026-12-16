@@ -279,8 +279,12 @@ type Widget struct {
 	// does not start under it (a table's header and first row), it goes to the next page with
 	// it (a table's title).
 	KeepWithNext bool `json:"keepWithNext,omitempty"`
-	CellPadding  *Box `json:"cellPadding,omitempty"`
-	IsHeader     bool `json:"isHeader,omitempty"`
+	// PageBreakBefore: a block that always starts a page, even when it fits under the one
+	// before it (a document's breakdown after its totals). A page's first block is already
+	// there.
+	PageBreakBefore bool `json:"pageBreakBefore,omitempty"`
+	CellPadding     *Box `json:"cellPadding,omitempty"`
+	IsHeader        bool `json:"isHeader,omitempty"`
 
 	// Image-specific fields for when widget.Type == "image" or "qr"
 	Bytes        []byte  `json:"bytes,omitempty"`

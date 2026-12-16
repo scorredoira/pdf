@@ -77,7 +77,7 @@ and `top|middle|bottom`), `bold`, `fontSize`, `fontFamily`, `color`,
 On a page's own blocks: `keepWithPrevious` (never starts a page alone after a table: the
 table's last rows go with it, a document's totals) and `keepWithNext` (never ends a page
 alone: when the next block does not start under it, it goes to the next page with it, a
-table's title). A table never starts a page with its header alone: where its first row does
+table's title) and `pageBreakBefore` (always starts a new page, a document's breakdown). A table never starts a page with its header alone: where its first row does
 not fit under the header, the whole table starts the next page.
 
 Colors are hex only — `#rgb` or `#rrggbb`; anything else is ignored. Sizes are

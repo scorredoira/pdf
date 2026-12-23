@@ -163,8 +163,11 @@ type WidgetJSON struct {
 // Page represents a page in the PDF
 type Page struct {
 	Widget
-	Header           *Widget `json:"header,omitempty"`
-	Footer           *Widget `json:"footer,omitempty"`
+	Header *Widget `json:"header,omitempty"`
+	Footer *Widget `json:"footer,omitempty"`
+	// FooterLast is the footer of the document's last page, when the one written has blocks
+	// with page="last"; Footer is then the same without them.
+	FooterLast       *Widget `json:"footerLast,omitempty"`
 	ResetPageNumbers bool    `json:"resetPageNumbers,omitempty"`
 }
 
@@ -248,9 +251,11 @@ type Widget struct {
 	Direction       Direction `json:"direction,omitempty"`
 	Children        []*Widget `json:"children,omitempty"`
 	Hidden          bool      `json:"hidden,omitempty"`
-	Value           string    `json:"value,omitempty"`
-	ValueLines      []string  `json:"valueLines,omitempty"`
-	Wrap            bool      `json:"wrap,omitempty"`
+	// LastPage (page="last"): a block of the footer drawn only on the document's last page.
+	LastPage   bool     `json:"lastPage,omitempty"`
+	Value      string   `json:"value,omitempty"`
+	ValueLines []string `json:"valueLines,omitempty"`
+	Wrap       bool     `json:"wrap,omitempty"`
 	// OwnDirection (dir="auto"): its text reads in the direction of its first letter that has
 	// one (a Latin description on a Hebrew receipt), its place on the page the document's
 	OwnDirection bool            `json:"ownDirection,omitempty"`

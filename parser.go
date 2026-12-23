@@ -35,6 +35,10 @@ func Parse(source string) (*Document, error) {
 		return nil, fmt.Errorf("document has no root element")
 	}
 
+	if err := checkPageAttr(root, nil); err != nil {
+		return nil, err
+	}
+
 	// Allow implicit document and page
 	if root.Tag != "document" {
 		el := newXMLElement("document")
@@ -85,6 +89,28 @@ func Parse(source string) (*Document, error) {
 	}
 
 	return doc, nil
+}
+
+// checkPageAttr refuses a page attribute that would do nothing: it is read only on a direct
+// child of a page's footer, and its one value is "last".
+func checkPageAttr(el, parent *xmlElement) error {
+	value := getAttrValue(el, "page", "")
+	if value != "" {
+		if parent == nil || parent.Tag != "footer" {
+			return fmt.Errorf("page=%q on <%s>: only a direct child of <footer> takes it", value, el.Tag)
+		}
+		if value != "last" {
+			return fmt.Errorf("unknown page %q on <%s>: it is last", value, el.Tag)
+		}
+	}
+
+	for _, child := range el.ChildElements() {
+		if err := checkPageAttr(child, el); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func parsePage(el *xmlElement, doc *Document) (*Page, error) {
@@ -669,6 +695,7 @@ func parseWidget(el *xmlElement) (*Widget, error) {
 	}
 
 	w.Hidden = parseBoolAttr(el, "hidden", false)
+	w.LastPage = getAttrValue(el, "page", "") == "last"
 	w.KeepWithPrevious = parseBoolAttr(el, "keepWithPrevious", false)
 	w.KeepWithNext = parseBoolAttr(el, "keepWithNext", false)
 	w.PageBreakBefore = parseBoolAttr(el, "pageBreakBefore", false)

@@ -52,7 +52,10 @@ both parse).
     number or Latin word inside it keeps its own order. A `ltr` document reorders
     only the lines that contain right-to-left text.
 - **`page`** — `resetPageNumbers`, and optional `<header>`/`<footer>` children (a div
-  drawn on every page; `{page}` and `{pages}` are substituted in their text).
+  drawn on every page; `{page}` and `{pages}` are substituted in their text). A direct
+  child of `<footer>` with `page="last"` is drawn only on the document's last page, whose
+  content leaves room for it: a table's last rows go to a page more when they would end
+  under it. On any other element `page` is an error.
 - **`div`** — the generic container; text is its content, children flow by
   `direction` (`row` / `column`).
 - **`table`** — `cellPadding`, `cellBorder`, `border`, `alternateColor`,

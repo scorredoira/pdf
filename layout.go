@@ -175,9 +175,13 @@ func (l *Layouter) makePageAbsolute(page *Page) {
 	}
 
 	if page.Footer != nil {
-		bottom := page.Calculated.OuterHeight - page.Footer.Calculated.OuterHeight - 1
-		l.makeWidgetAbsolute(page.Footer, 0, bottom)
+		l.makeWidgetAbsolute(page.Footer, 0, footerY(page, page.Footer))
 	}
+}
+
+// footerY is where a footer starts: it stands on the bottom of its page.
+func footerY(page *Page, footer *Widget) float64 {
+	return page.Calculated.OuterHeight - footer.Calculated.OuterHeight - 1
 }
 
 // makeWidgetAbsolute converts widget positions to absolute coordinates
@@ -215,8 +219,36 @@ func (l *Layouter) initPageSize(page *Page) {
 	}
 
 	if page.Footer != nil {
+		l.separateLastFooter(page)
+		if page.FooterLast != nil {
+			l.initCalculatedInfo(page.FooterLast, &page.Widget)
+			l.initWidgetSize(page.FooterLast, page.Calculated.OuterWidth)
+		}
+
 		l.initCalculatedInfo(page.Footer, &page.Widget)
 		l.initWidgetSize(page.Footer, page.Calculated.OuterWidth)
+	}
+}
+
+// separateLastFooter keeps the footer as written for the document's last page, when it has
+// blocks with page="last", and takes them out of the one of every other page. They are two
+// widgets because their heights differ, and each stands on the bottom of its page.
+func (l *Layouter) separateLastFooter(page *Page) {
+	var everyPage []*Widget
+	for _, child := range page.Footer.Children {
+		if !child.LastPage {
+			everyPage = append(everyPage, child)
+		}
+	}
+	if len(everyPage) == len(page.Footer.Children) {
+		return
+	}
+
+	page.FooterLast = page.Footer
+	page.Footer = l.deepCloneWidget(page.FooterLast)
+	page.Footer.Children = nil
+	for _, child := range everyPage {
+		page.Footer.Children = append(page.Footer.Children, l.deepCloneWidget(child))
 	}
 }
 
@@ -285,8 +317,24 @@ func (l *Layouter) initValueSize(w *Widget) {
 func (l *Layouter) splitPages(doc *Document) {
 	var pages []*Page
 
-	for _, page := range doc.Pages {
-		splitted := l.splitPage(page)
+	for i, page := range doc.Pages {
+		// only the last <page> written can give the document's last page
+		isLast := i == len(doc.Pages)-1
+		if !isLast || page.FooterLast == nil {
+			splitted, _ := l.splitPage(page, 0)
+			pages = append(pages, splitted...)
+			continue
+		}
+
+		reserve := l.lastFooterReserve(page)
+		splitted, bottom := l.splitPage(page, reserve)
+		if len(splitted) > 0 {
+			// a block too tall to leave the footer its room: the footer goes on a page after it
+			if reserve > 0 && bottom > page.Calculated.InnerHeight-reserve {
+				splitted = append(splitted, l.copyPage(page, false))
+			}
+			splitted[len(splitted)-1].Footer = page.FooterLast
+		}
 		pages = append(pages, splitted...)
 	}
 
@@ -299,8 +347,20 @@ func (l *Layouter) splitPages(doc *Document) {
 	}
 }
 
+// lastFooterReserve is how much of the content's height the footer of the last page covers:
+// what the content of that page must leave free. Zero when the page's padding holds it.
+func (l *Layouter) lastFooterReserve(page *Page) float64 {
+	footerTop := footerY(page, page.FooterLast)
+	contentBottom := page.Calculated.Y + page.Calculated.InnerHeight
+
+	return max(contentBottom-footerTop, 0)
+}
+
 // splitPage splits a single page when content overflows
-func (l *Layouter) splitPage(page *Page) []*Page {
+//
+// reserve is what the page its last block ends on leaves free at the bottom, for the footer
+// of the document's last page. It also answers where the content ends on that page.
+func (l *Layouter) splitPage(page *Page, reserve float64) ([]*Page, float64) {
 	var pages []*Page
 
 	children := page.Children
@@ -312,6 +372,7 @@ func (l *Layouter) splitPage(page *Page) []*Page {
 	pageBottom := pageInnerHeight
 
 	var currentY float64
+	var contentEnd float64
 	var currentPage *Page
 
 	for i := 0; i < len(children); i++ {
@@ -335,12 +396,20 @@ func (l *Layouter) splitPage(page *Page) []*Page {
 		// breaks before always moves.
 		if len(currentPage.Children) > 0 {
 			needed := bottom
+			limit := pageBottom
+			if i == len(children)-1 {
+				limit -= reserve
+			}
 			if w.Type == "table" {
 				needed = currentY + l.leadHeight(w)
+				if needed < bottom {
+					// it goes on to another page, which is the one that leaves the room
+					limit = pageBottom
+				}
 			} else if w.KeepWithNext && i+1 < len(children) {
 				needed = bottom + page.Gap + l.leadHeight(children[i+1])
 			}
-			if needed > pageBottom || w.PageBreakBefore {
+			if needed > limit || w.PageBreakBefore {
 				currentY = 0
 				currentPage = l.copyPage(page, false)
 				pages = append(pages, currentPage)
@@ -358,8 +427,12 @@ func (l *Layouter) splitPage(page *Page) []*Page {
 		if w.Type == "table" {
 			breakMargin := w.BreakMargin
 			tail := l.keptTail(children[i+1:], page.Gap)
-			if bottom+breakMargin > pageBottom || (tail > 0 && bottom+tail > pageBottom) {
-				result := l.splitTable(w, currentPage, currentY, page, &pages, tail)
+			room := float64(0)
+			if l.keptToTheEnd(children[i+1:]) {
+				room = reserve
+			}
+			if bottom+breakMargin > pageBottom-room || (tail > 0 && bottom+tail > pageBottom-room) {
+				result := l.splitTable(w, currentPage, currentY, page, &pages, tail, room)
 				currentPage = result.currentPage
 
 				currentY = 0
@@ -370,6 +443,7 @@ func (l *Layouter) splitPage(page *Page) []*Page {
 		}
 
 		currentY += w.Calculated.OuterHeight
+		contentEnd = currentY
 		if page.Gap > 0 {
 			currentY += page.Gap
 		}
@@ -379,7 +453,7 @@ func (l *Layouter) splitPage(page *Page) []*Page {
 		}
 	}
 
-	return pages
+	return pages, contentEnd
 }
 
 // leadHeight is how much of a block has to fit for it to start on a page: a table's header and
@@ -413,6 +487,18 @@ func (l *Layouter) keptTail(widgets []*Widget, gap float64) float64 {
 	return tail
 }
 
+// keptToTheEnd tells whether every block left keeps with the table before them (none left
+// included): the page the table ends on is then the document's last one.
+func (l *Layouter) keptToTheEnd(widgets []*Widget) bool {
+	for _, w := range widgets {
+		if !w.KeepWithPrevious {
+			return false
+		}
+	}
+
+	return true
+}
+
 // resetY recalculates Y positions for widgets
 func (l *Layouter) resetY(widgets []*Widget, currentY, gap float64) {
 	y := currentY
@@ -431,8 +517,10 @@ func (l *Layouter) resetY(widgets []*Widget, currentY, gap float64) {
 // tail is the height of the blocks that keep with the table (keptTail). When the rows left
 // fit on a page but those blocks do not fit under them, the last rows go to the next page so
 // the blocks never start one alone — once, and only when it leaves rows on both pages.
+//
+// reserve is what the page the table ends on leaves free for the footer of the last page.
 func (l *Layouter) splitTable(w *Widget, currentPage *Page, currentY float64, page *Page, pages *[]*Page,
-	tail float64) *splitTableResult {
+	tail, reserve float64) *splitTableResult {
 	margin := float64(0)
 	if w.Margin != nil {
 		margin = w.Margin.Top + w.Margin.Bottom
@@ -461,24 +549,10 @@ func (l *Layouter) splitTable(w *Widget, currentPage *Page, currentY float64, pa
 
 	// Main table splitting loop
 	for {
-		var index int
-		found := false
-
 		// Filter only rows that fit. breakMargin reserves space at the
 		// bottom of the page for the carry footer + downstream widgets
 		// (totals/footnotes), matching the TS layout.
-		for i := 0; i < len(rows); i++ {
-			row := rows[i]
-
-			rowBottom := currentY + row.Calculated.OuterY + row.Calculated.OuterHeight + table.BreakMargin
-
-			if rowBottom > innerHeight {
-				break
-			}
-
-			index = i + 1
-			found = true
-		}
+		index := l.rowsThatFit(rows, currentY+table.BreakMargin, innerHeight)
 
 		if len(rows) == 0 {
 			break
@@ -486,10 +560,21 @@ func (l *Layouter) splitTable(w *Widget, currentPage *Page, currentY float64, pa
 
 		// No row fit on this page: force the first one so taller-than-page
 		// rows aren't lost.
-		if !found {
+		if index == 0 {
 			index = 1
-			found = true
 		}
+
+		// the table would end here, on the last page: the rows over the footer go to the next
+		// one, and this page keeps a row of its own at least
+		if index == len(rows) && reserve > 0 && tail == 0 {
+			least := 1
+			if headerRow != nil {
+				least = 2
+			}
+			fitting := l.rowsThatFit(rows, currentY+table.BreakMargin, innerHeight-reserve)
+			index = min(max(fitting, least), len(rows))
+		}
+
 		// A page the table goes on to starts with its header again: it takes a row besides,
 		// however tall. Else a row taller than the page moves on page after page, each with
 		// the header alone, without end.
@@ -508,7 +593,7 @@ func (l *Layouter) splitTable(w *Widget, currentPage *Page, currentY float64, pa
 		}
 
 		if index == len(rows) && tail > 0 && !tailKept {
-			index = l.rowsLeavingTail(rows, currentY, innerHeight, tail, headerRow != nil)
+			index = l.rowsLeavingTail(rows, currentY, innerHeight-reserve, tail, headerRow != nil)
 			tailKept = true
 		}
 
@@ -589,6 +674,17 @@ func (l *Layouter) splitTable(w *Widget, currentPage *Page, currentY float64, pa
 		currentPage:  currentPage,
 		pageBreak:    pageBreak,
 	}
+}
+
+// rowsThatFit is how many rows, from the first, end above limit when the table starts at y.
+func (l *Layouter) rowsThatFit(rows []*Widget, y, limit float64) int {
+	for i, row := range rows {
+		if y+row.Calculated.OuterY+row.Calculated.OuterHeight > limit {
+			return i
+		}
+	}
+
+	return len(rows)
 }
 
 // rowsLeavingTail is how many of the rows a page keeps when all of them fit but the tail
@@ -765,6 +861,10 @@ func (l *Layouter) setPagePositions(page *Page) {
 	if page.Footer != nil {
 		// in makeAbsolute() is moved to the bottom
 		l.setWidgetPosition(page.Footer, 0, 0)
+	}
+
+	if page.FooterLast != nil {
+		l.setWidgetPosition(page.FooterLast, 0, 0)
 	}
 }
 

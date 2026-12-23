@@ -248,7 +248,12 @@ func (r *Renderer) renderImage(w *Widget) error {
 
 	if len(w.Bytes) > 0 {
 		// Create image holder from bytes
-		imgHolder, err := gopdf.ImageHolderByBytes(w.Bytes)
+		data, err := drawableImage(w.Bytes)
+		if err != nil {
+			return fmt.Errorf("failed to read image: %w", err)
+		}
+
+		imgHolder, err := gopdf.ImageHolderByBytes(data)
 		if err != nil {
 			return fmt.Errorf("failed to create image holder: %v", err)
 		}

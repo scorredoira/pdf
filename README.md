@@ -62,7 +62,7 @@ both parse).
   `carry="true"` is summed across page breaks and the running total replaces
   `{carry}` in `<carryHeader>`/`<carryFooter>`. Data rows are `<row>` of `<cell>`; every
   row has as many cells as the first (the `<columns>` when present), or it is an error.
-- **`image`** — `data` (base64, raw standard encoding), `imgWidth`/`imgHeight`,
+- **`image`** — `data` (PNG, JPEG, GIF or WebP; base64, raw standard encoding), `imgWidth`/`imgHeight`,
   `imgMaxWidth`/`imgMaxHeight` (keeps the aspect ratio).
 - **`qr`** — `code`, `level` (`low`/`medium`/`high`/`highest`), `version`, `size`.
 

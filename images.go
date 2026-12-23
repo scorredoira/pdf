@@ -5,10 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/draw"
+	"image/png"
 
 	_ "image/gif"
 	_ "image/jpeg"
-	_ "image/png"
 
 	_ "golang.org/x/image/webp"
 )
@@ -34,4 +35,32 @@ func decodeImageConfig(data []byte) (image.Config, string, error) {
 			ErrImageTooLarge, cfg.Width, cfg.Height, MaxImagePixels/1_000_000)
 	}
 	return cfg, format, nil
+}
+
+// drawableImage is the image in a format gopdf draws: a PNG or a JPEG as it is, any other
+// (WebP, GIF) converted to PNG.
+func drawableImage(data []byte) ([]byte, error) {
+	_, format, err := decodeImageConfig(data)
+	if err != nil {
+		return nil, err
+	}
+	if format == "png" || format == "jpeg" {
+		return data, nil
+	}
+
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+
+	// 8 bits per channel: png.Encode writes 16 for a WebP with transparency, which gopdf refuses.
+	rgba := image.NewNRGBA(img.Bounds())
+	draw.Draw(rgba, rgba.Bounds(), img, img.Bounds().Min, draw.Src)
+
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, rgba); err != nil {
+		return nil, err
+	}
+
+	return buf.Bytes(), nil
 }
